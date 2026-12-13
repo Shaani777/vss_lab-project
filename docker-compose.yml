@@ -1,0 +1,113 @@
+services:
+  cowrie:
+    image: cowrie/cowrie:latest
+    container_name: cowrie
+    ports:
+      - "2222:2222"
+      - "2223:2223"
+    environment:
+      - COWRIE_TELNET_ENABLED=yes
+      - COWRIE_HONEYPOT_HOSTNAME=prod-db-01
+    volumes:
+      - cowrie-logs:/cowrie/cowrie-git/var/log/cowrie
+      - cowrie-dl:/cowrie/cowrie-git/var/lib/cowrie/downloads
+      - ./cowrie/userdb.txt:/cowrie/cowrie-git/etc/userdb.txt:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    restart: unless-stopped
+    networks: [honeynet]
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ports: ["9200:9200"]
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    networks: [honeynet]
+
+  es-init:
+    image: curlimages/curl:8.10.1
+    container_name: es-init
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    volumes: ["./elasticsearch/template.json:/template.json:ro"]
+    entrypoint: ["sh", "-c", "curl -s -X PUT http://elasticsearch:9200/_index_template/honeypot -H 'Content-Type: application/json' -d @/template.json"]
+    networks: [honeynet]
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports: ["5601:5601"]
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+    networks: [honeynet]
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.15.0
+    container_name: filebeat
+    user: root
+    command: ["filebeat", "-e", "--strict.perms=false"]
+    volumes:
+      - cowrie-logs:/logs:ro
+      - ./filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - filebeat-data:/usr/share/filebeat/data
+    depends_on:
+      es-init: { condition: service_completed_successfully }
+      cowrie: { condition: service_started }
+    restart: unless-stopped
+    networks: [honeynet]
+
+  enrich:
+    build: ./analytics
+    container_name: enrich
+    command: ["python", "enrich.py"]
+    environment: [ES_URL=http://elasticsearch:9200]
+    depends_on:
+      es-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+    networks: [honeynet]
+
+  alert:
+    build: ./analytics
+    container_name: alert
+    command: ["python", "alert.py"]
+    environment:
+      - ES_URL=http://elasticsearch:9200
+      - DISCORD_WEBHOOK=${DISCORD_WEBHOOK:-}
+      - THRESHOLD=${THRESHOLD:-15}
+    depends_on:
+      es-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+    networks: [honeynet]
+
+  kali:
+    image: kalilinux/kali-rolling
+    container_name: kali
+    profiles: ["attack"]
+    command: ["sleep", "infinity"]
+    volumes: ["./attacks:/attacks:ro"]
+    networks: [honeynet]
+
+volumes:
+  cowrie-logs:
+  cowrie-dl:
+  esdata:
+  filebeat-data:
+
+networks:
+  honeynet:
+    driver: bridge

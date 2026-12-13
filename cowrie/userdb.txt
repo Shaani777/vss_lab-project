@@ -1,0 +1,6 @@
+root:x:!root
+root:x:!123456
+root:x:!password
+root:x:toor
+admin:x:admin123
+ubuntu:x:ubuntu
